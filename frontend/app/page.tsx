@@ -28,6 +28,11 @@ export default function Home() {
   const [apiStatus, setApiStatus] = useState<'checking' | 'connected' | 'disconnected'>('checking');
   const [currentTime, setCurrentTime] = useState(new Date());
   const [scanStatus, setScanStatus] = useState<'ready' | 'scanning' | 'success' | 'no-face'>('ready');
+  const [isLowLight, setIsLowLight] = useState(false);
+  const [lightLevel, setLightLevel] = useState(100);
+  const [scanAttempts, setScanAttempts] = useState(0);
+  const [showFallback, setShowFallback] = useState(false);
+  const [torchSupported, setTorchSupported] = useState(false);
 
   // Bangkok Hospital Colors - Blue & Red
   const colors = {
@@ -57,6 +62,57 @@ export default function Home() {
       .catch(err => console.error("API ERROR:", err));
   }, []);
 
+  const checkLightLevel = useCallback(() => {
+    if (!videoRef.current || !isStreaming) return;
+
+    const video = videoRef.current;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    canvas.width = 64;
+    canvas.height = 48;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    try {
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const data = imageData.data;
+      let brightness = 0;
+
+      for (let i = 0; i < data.length; i += 4) {
+        brightness += (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+      }
+
+      let avgBrightness = brightness / (data.length / 4);
+      const lightPct = Math.min(100, Math.round((avgBrightness / 255) * 100));
+      setLightLevel(lightPct);
+
+      const lowLight = lightPct < 40; // Threshold
+      setIsLowLight(lowLight);
+
+      if (lowLight && torchSupported && videoRef.current.srcObject) {
+        const track = (videoRef.current.srcObject as MediaStream).getVideoTracks()[0];
+        if (track && track.getCapabilities && (track.getCapabilities() as any).torch) {
+          track.applyConstraints({
+            advanced: [{ torch: true } as any]
+          }).catch(err => console.log("Torch error:", err));
+        }
+      }
+    } catch (e) {
+      console.error("Light check error", e);
+    }
+  }, [isStreaming, torchSupported]);
+
+  useEffect(() => {
+    let interval: NodeJS.Timeout;
+    if (isStreaming) {
+      interval = setInterval(checkLightLevel, 1000);
+    }
+    return () => {
+      if (interval) clearInterval(interval);
+    };
+  }, [isStreaming, checkLightLevel]);
+
   // Auto capture interval
   useEffect(() => {
     let interval: NodeJS.Timeout;
@@ -80,6 +136,14 @@ export default function Home() {
         setIsStreaming(true);
         setError(null);
         setScanStatus('ready');
+        setScanAttempts(0);
+        setShowFallback(false);
+
+        const track = stream.getVideoTracks()[0];
+        if (track && track.getCapabilities) {
+          const caps = track.getCapabilities() as any;
+          setTorchSupported(!!caps.torch);
+        }
       }
     } catch (err) {
       setError('ไม่สามารถเข้าถึงกล้องได้ กรุณาอนุญาตการใช้งานกล้อง');
@@ -89,11 +153,20 @@ export default function Home() {
   const stopCamera = () => {
     if (videoRef.current && videoRef.current.srcObject) {
       const tracks = (videoRef.current.srcObject as MediaStream).getTracks();
+      // Turn off torch if it was on
+      if (torchSupported) {
+        tracks.forEach(track => {
+          if (track.getCapabilities && (track.getCapabilities() as any).torch) {
+            track.applyConstraints({ advanced: [{ torch: false } as any] }).catch(() => { });
+          }
+        });
+      }
       tracks.forEach(track => track.stop());
       videoRef.current.srcObject = null;
       setIsStreaming(false);
       setIsAutoCapture(false);
       setScanStatus('ready');
+      setIsLowLight(false);
     }
   };
 
@@ -108,6 +181,13 @@ export default function Home() {
 
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
+
+    // AI Low-Light Enhancement Simulation (Brightness/Contrast Adjust)
+    if (isLowLight) {
+      ctx.filter = 'brightness(150%) contrast(120%)';
+    } else {
+      ctx.filter = 'none';
+    }
     ctx.drawImage(video, 0, 0);
 
     const imageData = canvas.toDataURL('image/jpeg', 0.8);
@@ -128,10 +208,17 @@ export default function Home() {
 
       if (data.success && data.data?.face_detected) {
         setScanStatus('success');
+        setScanAttempts(0);
+        setShowFallback(false);
         // Save to sessionStorage for Result page
         sessionStorage.setItem('facepsy_result', JSON.stringify(data.data));
       } else {
         setScanStatus('no-face');
+        setScanAttempts(prev => {
+          const next = prev + 1;
+          if (next >= 3 && isLowLight) setShowFallback(true);
+          return next;
+        });
       }
     } catch (err) {
       setError('การวิเคราะห์ล้มเหลว กรุณาตรวจสอบการเชื่อมต่อ');
@@ -201,7 +288,7 @@ export default function Home() {
 
     if (matched) {
       const value = matched[1];
-      return typeof value === 'number' ? value : parseFloat(value); 
+      return typeof value === 'number' ? value : parseFloat(value);
     }
 
     // Range maybe from other AU mapping fallback (tiny or no key match)
@@ -268,7 +355,7 @@ export default function Home() {
   // Format date in Thai
   const formatThaiDate = (date: Date) => {
     const thaiMonths = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน',
-                        'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+      'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
     const thaiDays = ['วันอาทิตย์', 'วันจันทร์', 'วันอังคาร', 'วันพุธ', 'วันพฤหัสบดี', 'วันศุกร์', 'วันเสาร์'];
     const buddhistYear = date.getFullYear() + 543;
     return `${thaiDays[date.getDay()]}ที่ ${date.getDate()} ${thaiMonths[date.getMonth()]} ${buddhistYear}`;
@@ -359,19 +446,19 @@ export default function Home() {
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <InstructionItem
-                icon={<svg width="18" height="18" viewBox="0 0 24 24" fill={colors.primary}><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>}
+                icon={<svg width="18" height="18" viewBox="0 0 24 24" fill={colors.primary}><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" /></svg>}
                 title="Remove Accessories"
                 subtitle="กรุณาถอดแว่นตา หน้ากาก หรือหมวก"
                 color={colors.primary}
               />
               <InstructionItem
-                icon={<svg width="18" height="18" viewBox="0 0 24 24" fill={colors.primary}><path d="M9 11.75c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zm6 0c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/></svg>}
+                icon={<svg width="18" height="18" viewBox="0 0 24 24" fill={colors.primary}><path d="M9 11.75c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zm6 0c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z" /></svg>}
                 title="Position Face"
                 subtitle="วางใบหน้าให้อยู่ในกรอบวงกลม"
                 color={colors.primary}
               />
               <InstructionItem
-                icon={<svg width="18" height="18" viewBox="0 0 24 24" fill={colors.primary}><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm3.5-9c.83 0 1.5-.67 1.5-1.5S16.33 8 15.5 8 14 8.67 14 9.5s.67 1.5 1.5 1.5zm-7 0c.83 0 1.5-.67 1.5-1.5S9.33 8 8.5 8 7 8.67 7 9.5 7.67 11 8.5 11zm3.5 6.5c2.33 0 4.31-1.46 5.11-3.5H6.89c.8 2.04 2.78 3.5 5.11 3.5z"/></svg>}
+                icon={<svg width="18" height="18" viewBox="0 0 24 24" fill={colors.primary}><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm3.5-9c.83 0 1.5-.67 1.5-1.5S16.33 8 15.5 8 14 8.67 14 9.5s.67 1.5 1.5 1.5zm-7 0c.83 0 1.5-.67 1.5-1.5S9.33 8 8.5 8 7 8.67 7 9.5 7.67 11 8.5 11zm3.5 6.5c2.33 0 4.31-1.46 5.11-3.5H6.89c.8 2.04 2.78 3.5 5.11 3.5z" /></svg>}
                 title="Stay Relaxed"
                 subtitle="ทำใจให้สบาย แสดงสีหน้าตามธรรมชาติ"
                 color={colors.primary}
@@ -414,8 +501,8 @@ export default function Home() {
                 gap: '8px',
                 padding: '8px 18px',
                 background: scanStatus === 'success' ? '#E8F5E9' :
-                           scanStatus === 'scanning' ? '#FFF8E1' :
-                           scanStatus === 'no-face' ? colors.accentLight : colors.lightBg,
+                  scanStatus === 'scanning' ? '#FFF8E1' :
+                    scanStatus === 'no-face' ? colors.accentLight : colors.lightBg,
                 borderRadius: '25px'
               }}>
                 <div style={{
@@ -423,24 +510,73 @@ export default function Home() {
                   height: '10px',
                   borderRadius: '50%',
                   background: scanStatus === 'success' ? colors.success :
-                             scanStatus === 'scanning' ? colors.warning :
-                             scanStatus === 'no-face' ? colors.accent : colors.primary,
+                    scanStatus === 'scanning' ? colors.warning :
+                      scanStatus === 'no-face' ? colors.accent : colors.primary,
                   animation: scanStatus === 'scanning' ? 'pulse 1s infinite' : 'none'
                 }} />
                 <span style={{
                   fontSize: '0.85rem',
                   fontWeight: '500',
                   color: scanStatus === 'success' ? colors.success :
-                         scanStatus === 'scanning' ? colors.warning :
-                         scanStatus === 'no-face' ? colors.accent : colors.primary
+                    scanStatus === 'scanning' ? colors.warning :
+                      scanStatus === 'no-face' ? colors.accent : colors.primary
                 }}>
                   {scanStatus === 'success' ? 'Face Detected / ตรวจพบใบหน้า' :
-                   scanStatus === 'scanning' ? 'Scanning... / กำลังสแกน...' :
-                   scanStatus === 'no-face' ? 'No Face / ไม่พบใบหน้า' :
-                   'Ready to Scan / พร้อมใช้งาน'}
+                    scanStatus === 'scanning' ? 'Scanning... / กำลังสแกน...' :
+                      scanStatus === 'no-face' ? 'No Face / ไม่พบใบหน้า' :
+                        'Ready to Scan / พร้อมใช้งาน'}
                 </span>
               </div>
             </div>
+
+            {isLowLight && isStreaming && (
+              <div style={{
+                marginBottom: '18px',
+                padding: '10px 16px',
+                background: '#FFF3E0',
+                borderLeft: '4px solid #FF9800',
+                borderRadius: '8px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+                animation: 'pulse 2s infinite'
+              }}>
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="#FF9800" style={{ flexShrink: 0 }}>
+                  <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z" />
+                </svg>
+                <div>
+                  <p style={{ margin: 0, fontSize: '0.9rem', fontWeight: 'bold', color: '#E65100' }}>
+                    แสงไม่เพียงพอ (Low Light) แสงปัจจุบัน: {lightLevel}%
+                  </p>
+                  <p style={{ margin: 0, fontSize: '0.8rem', color: '#E65100' }}>
+                    กำลังใช้ AI ปรับภาพอัตโนมัติ กรุณาเพิ่มแสงหากสแกนไม่สำเร็จ {torchSupported ? '(เปิดสแกนด้วยแฟลชอัตโนมัติแล้ว)' : ''}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {showFallback && (
+              <div style={{
+                marginBottom: '18px',
+                padding: '16px',
+                background: '#E8EAF6',
+                border: '1px solid #3F51B5',
+                borderRadius: '12px',
+                textAlign: 'center'
+              }}>
+                <p style={{ margin: '0 0 12px', fontSize: '0.95rem', color: '#1A237E', fontWeight: '600' }}>
+                  การสแกนใบหน้าล้มเหลวเนื่องจากสภาพแสง กรุณาใช้วิธีอื่นแทน
+                </p>
+                <div style={{ display: 'flex', gap: '10px', justifyContent: 'center' }}>
+                  <button onClick={() => alert("เข้าสู่ระบบด้วย PIN")} style={{ padding: '10px 16px', background: '#3F51B5', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: '600' }}>
+                    ใช้ PIN
+                  </button>
+                  <button onClick={() => alert("เข้าสู่ระบบด้วยลายนิ้วมือ")} style={{ padding: '10px 16px', background: 'white', color: '#3F51B5', border: '1px solid #3F51B5', borderRadius: '8px', cursor: 'pointer', fontWeight: '600' }}>
+                    ใช้ลายนิ้วมือ
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Camera Container */}
             <div style={{
@@ -459,7 +595,9 @@ export default function Home() {
                   width: '100%',
                   height: '100%',
                   objectFit: 'cover',
-                  transform: 'scaleX(-1)'
+                  transform: 'scaleX(-1)',
+                  filter: isLowLight ? 'brightness(130%) contrast(110%)' : 'none',
+                  transition: 'filter 0.5s ease'
                 }}
               />
 
@@ -481,14 +619,14 @@ export default function Home() {
                     ry="145"
                     fill="none"
                     stroke={scanStatus === 'success' ? colors.success :
-                           scanStatus === 'scanning' ? colors.warning : colors.primary}
+                      scanStatus === 'scanning' ? colors.warning : colors.primary}
                     strokeWidth="3"
                     strokeDasharray={scanStatus === 'scanning' ? '10,5' : 'none'}
                   />
-                  <path d="M 30 70 L 30 30 L 70 30" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round"/>
-                  <path d="M 230 70 L 230 30 L 190 30" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round"/>
-                  <path d="M 30 250 L 30 290 L 70 290" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round"/>
-                  <path d="M 230 250 L 230 290 L 190 290" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round"/>
+                  <path d="M 30 70 L 30 30 L 70 30" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round" />
+                  <path d="M 230 70 L 230 30 L 190 30" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round" />
+                  <path d="M 30 250 L 30 290 L 70 290" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round" />
+                  <path d="M 230 250 L 230 290 L 190 290" fill="none" stroke={colors.accent} strokeWidth="4" strokeLinecap="round" />
                 </svg>
               </div>
 
@@ -504,7 +642,7 @@ export default function Home() {
                   background: 'linear-gradient(145deg, #34495E 0%, #2C3E50 100%)'
                 }}>
                   <svg width="70" height="70" viewBox="0 0 24 24" fill="#7F8C8D" style={{ marginBottom: '15px' }}>
-                    <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-5-6c.78 2.34 2.72 4 5 4s4.22-1.66 5-4H7z"/>
+                    <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-5-6c.78 2.34 2.72 4 5 4s4.22-1.66 5-4H7z" />
                   </svg>
                   <p style={{ color: '#BDC3C7', fontSize: '1rem', margin: 0 }}>คลิกเริ่มต้นเพื่อเปิดกล้อง</p>
                 </div>
@@ -620,7 +758,7 @@ export default function Home() {
             gap: '10px'
           }}>
             <svg width="22" height="22" viewBox="0 0 24 24" fill={colors.primary}>
-              <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z"/>
+              <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z" />
             </svg>
             Analysis Results / ผลการวิเคราะห์
           </h2>
@@ -628,7 +766,7 @@ export default function Home() {
           {!result?.success || !result.data ? (
             <div style={{ textAlign: 'center', padding: '40px 20px', color: colors.textLight }}>
               <svg width="60" height="60" viewBox="0 0 24 24" fill="#E0E0E0" style={{ marginBottom: '15px' }}>
-                <path d="M9 11.75c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zm6 0c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/>
+                <path d="M9 11.75c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zm6 0c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z" />
               </svg>
               <p style={{ margin: 0, fontSize: '0.95rem' }}>Scan face to see results</p>
               <p style={{ margin: '5px 0 0', fontSize: '0.85rem' }}>สแกนใบหน้าเพื่อดูผลวิเคราะห์</p>
@@ -726,7 +864,7 @@ export default function Home() {
                   color={au15Raw > 0.4 ? colors.accent : colors.primary}
                   highlight={au15Raw > 0.4}
                 />
-                
+
                 {/* ลูปโชว์ค่าอื่นๆ ที่ไม่ใช่ AU04 และ AU15 ที่จะอาจมีมาด้วย */}
                 {result.data.action_units && Object.entries(result.data.action_units)
                   .filter(([name]) => !name.includes('AU04') && !name.includes('AU15'))
